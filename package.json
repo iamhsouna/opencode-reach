@@ -1,0 +1,43 @@
+{
+  "name": "opencode-reach",
+  "version": "0.1.0",
+  "description": "Give an OpenCode agent eyes and hands: Chrome browser control (browsectl) plus Linux desktop control via computer-use-linux, in one install.",
+  "license": "MIT",
+  "author": "Hsouna Zinoubi",
+  "type": "commonjs",
+  "bin": {
+    "reach": "bin/reach.js",
+    "browsectl": "bin/browsectl.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "bin",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "agent",
+    "computer-use",
+    "browser",
+    "chrome",
+    "cdp",
+    "playwright-alternative",
+    "mcp",
+    "linux",
+    "wayland",
+    "at-spi",
+    "automation"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iamhsouna/opencode-reach.git"
+  },
+  "bugs": {
+    "url": "https://github.com/iamhsouna/opencode-reach/issues"
+  },
+  "homepage": "https://github.com/iamhsouna/opencode-reach#readme"
+}
