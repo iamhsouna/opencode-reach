@@ -1,161 +1,186 @@
 # opencode-reach
 
-**Give your OpenCode agent eyes and hands.**
+**Give any coding agent eyes and hands.**
 
-One install that adds two capabilities to an agent: it can drive a **real browser** and a **real Linux desktop** — reading pages and UI, clicking, typing, scrolling, and screenshotting — without pixel-guessing and without depending on MCP tool types your model or harness may not support.
+One install lets your agents drive a **real Chrome** and a **real Linux desktop**:
+read pages and UI, click, type, scroll, and screenshot, using structure rather than
+pixel-guessing. `reach install` finds the agents on your machine and wires all of them:
+
+| Agent | Skills | MCP servers |
+| --- | --- | --- |
+| Claude Code | `~/.claude/skills` | `claude mcp add -s user` |
+| OpenCode | `~/.claude/skills`, `~/.agents/skills` | `opencode.json` → `mcp.servers` (2.x) or `mcp` (1.x), Code Mode off, 120 s timeout |
+| Codex CLI | `~/.agents/skills` (+ `~/.codex/skills`) | `codex mcp add` |
+| Gemini CLI | `~/.agents/skills` | `gemini mcp add -s user` |
+| Cursor Agent | `~/.cursor/skills` | `~/.cursor/mcp.json` |
+| Crush | `~/.config/crush/skills` | `~/.config/crush/crush.json` |
+
+Any other agent with a shell can use the `browsectl` command, and any MCP client can
+launch `reach mcp browser` / `reach mcp desktop`.
 
 ```
-┌─ your OpenCode agent ────────────────────────────────────────────┐
-│                                                                  │
-│   browser  ───▶  browsectl  ──CDP──▶  Chrome/Chromium            │
-│                                                                  │
-│   desktop  ───▶  computer-use-linux ──AT-SPI + portals──▶  GNOME │
-│                                                                  │
-└──────────────────────────────────────────────────────────────────┘
+┌─ any agent ───────────────────────────────────────────────────────────┐
+│  browser_* tools / browsectl ──CDP──▶ Chrome (own profile)            │
+│  desktop tools ──▶ computer-use-linux ──AT-SPI + portals──▶ desktop   │
+└───────────────────────────────────────────────────────────────────────┘
 ```
 
-| Half | Backed by | Transport | Needs |
+| Half | Backed by | Interfaces | Needs |
 | --- | --- | --- | --- |
-| **Browser** | `browsectl` (this package) | Chrome DevTools Protocol over the shell | Chrome/Chromium |
-| **Desktop** | [`computer-use-linux`](https://github.com/agent-sh/computer-use-linux) (MIT) | MCP (stdio) | Linux, Node 22+ |
-
-`browsectl` is dependency-free (Node built-ins only). The desktop half reuses the excellent `computer-use-linux` MCP server rather than reimplementing it.
-
-## Why
-
-- **Works everywhere.** `browsectl` is an ordinary shell command, so it works in any harness — including ones that restrict MCP tool types or run local models. The desktop half is an MCP server, which OpenCode consumes natively.
-- **Structure over pixels.** The desktop server reads the AT-SPI accessibility tree, so the agent clicks *elements by role/name/index* instead of guessing coordinates. Faster, cheaper on tokens, and far less brittle.
-- **Nothing of yours gets hijacked.** The browser runs in its own profile, and the agent is told to open new tabs rather than navigate your existing ones.
-
-## Requirements
-
-- **Node.js 22+** (uses the built-in `fetch` and `WebSocket`).
-- **Google Chrome or Chromium** for the browser half.
-- **Linux** for the desktop half (Wayland or X11). Everything else still gets the browser.
+| **Browser** | `browsectl` (this package, zero dependencies) | shell CLI **and** MCP server | Chrome / Chromium / Brave |
+| **Desktop** | [`computer-use-linux`](https://github.com/agent-sh/computer-use-linux) (MIT) | MCP server + CLI | Linux: GNOME, KDE, Hyprland, niri, COSMIC, i3, X11 |
 
 ## Install
 
-```bash
-npm i -g opencode-reach
-reach setup     # Linux desktop prerequisites (AT-SPI, GNOME extension, input)
-reach install   # drop skills + wire the OpenCode MCP server
-```
-
-Or without installing:
+Requires **Node.js 22+**.
 
 ```bash
-npx opencode-reach help
+git clone https://github.com/iamhsouna/opencode-reach ~/.local/share/opencode-reach
+cd ~/.local/share/opencode-reach
+node bin/reach.js setup     # Linux desktop backend (optional)
+node bin/reach.js install   # commands, skills, and MCP servers for every agent found
+reach doctor                # check everything
 ```
 
-`reach install` writes the skills to `~/.claude/skills` and `~/.agents/skills` and adds an `mcp.servers.cu` entry to your OpenCode config, preserving everything already there. Preview with `reach install --dry-run`.
+or from npm: `npm i -g opencode-reach && reach setup && reach install`.
 
-## Quick start
+`install` is idempotent and safe to re-run. It:
 
-```bash
-reach doctor                     # what is ready?
+- puts `reach` and `browsectl` launchers in `~/.local/bin`, so agent configs survive Node upgrades;
+- copies skills, never overwriting a skill folder it did not create (`--force` to override);
+- registers `reach-browser` and `reach-desktop` MCP servers, preserving the rest of each config
+  and saving a timestamped `*.bak-reach-*` backup before editing a file.
 
-# browser
-browsectl launch
-browsectl newtab https://news.ycombinator.com
-browsectl snapshot
+Options: `--agents=claude,opencode`, `--no-desktop`, `--no-browser-mcp`, `--dry-run`.
+`reach uninstall` reverts all of it.
 
-# desktop
-reach desktop list_windows
-reach desktop screenshot
-```
+Restart your agents afterwards, then ask:
 
-Then just ask in OpenCode:
-
-> open example.com and summarise the page
+> open news.ycombinator.com and summarise the top 5 stories
+> fill in the signup form on localhost:3000 and tell me what errors show up
 > take a screenshot and tell me what's on screen
-> open the Files app and create a folder called demo
 
 ## Browser: `browsectl`
 
-A tiny CDP client. Core loop: **open → snapshot → click/type → snapshot**.
+### Use your own browser and logins
 
 ```bash
-browsectl status                       # is Chrome + CDP up?
-browsectl launch [--headless]
-browsectl newtab https://example.com   # open in a new tab (safe default)
-browsectl snapshot                     # title, page text, interactive elements with [ref] numbers
-browsectl click <ref>
-browsectl type <ref> "text" --enter
-browsectl text | html | eval "<js>" | screenshot [file]
-browsectl tabs | back | forward | reload | close
+browsectl use user
 ```
 
-| Env | Default | Purpose |
-| --- | --- | --- |
-| `BROWSER_CDP_PORT` | `9222` | DevTools port |
-| `BROWSER_PROFILE_DIR` | `~/.local/share/reach/chrome-profile` | Chrome profile |
-| `CHROME_BIN` | auto-detect | Chrome/Chromium binary |
+1. In your everyday Chrome, Chromium, Brave or Edge (version 144 or newer), open
+   `chrome://inspect/#remote-debugging` and turn on **Allow remote debugging for this browser instance**.
+2. The first command asks you to **Allow** the connection, once per browser session.
+   A small background broker keeps that approved connection open and shares it with
+   every agent and command, so you are not asked on every click.
 
-Point `BROWSER_PROFILE_DIR` at your own profile to share logins. Note: Chrome
-**refuses remote debugging on its default data directory**, so use a copy, a bind
-mount, or another path you own (see the security note below).
+You don't need to copy your profile or restart the browser. Agents see your real sessions
+(Gmail, GitHub, dashboards, and so on). Safety rules in this mode:
+
+- Agents work only in tabs they open. Your tabs are untouched unless you hand one over
+  with `browsectl tab <n>`.
+- `closetab` refuses your tabs, and `browsectl close` only disconnects; it never quits your browser.
+- Turning the toggle off, or closing the browser, revokes access immediately.
+
+`browsectl use managed` switches back to the separate automation profile, which is the default
+and runs on port 9333.
+
+### Commands
+
+Core loop: **open → snapshot → click/type → snapshot**. Chrome starts automatically.
+
+```bash
+browsectl open github.com/trending      # new tab; non-URLs are searched
+browsectl snapshot                      # text + numbered elements
+#   [4] textbox "Search" value=""
+#   [7] select "Language" value="Any" options=[Any | Go | Rust]
+#   [9] checkbox "Remember me" (checked)
+browsectl type 4 "reach" --enter
+browsectl select 7 Rust
+browsectl click 12
+browsectl wait "Results" ; browsectl screenshot --full
+```
+
+| Command | |
+| --- | --- |
+| `open <url\|search> [--here]`, `goto <url>` | new tab / current tab |
+| `snapshot [--max N] [--no-text]` | page text + interactive elements (pierces shadow DOM, same-origin iframes) |
+| `click <ref> [--double\|--right]` | real mouse events; detects overlays covering the target |
+| `type <ref> <text> [--enter] [--append]` | React/Vue-safe input |
+| `select <ref> <option…>` · `press <key>` · `hover <ref>` | `press Control+a`, `Shift+Tab`, `PageDown`, … |
+| `scroll up\|down\|top\|bottom\|<ref>` | wheel events, so inner scroll panes work |
+| `wait <text>` · `wait --selector css [--gone]` · `wait <ms>` | |
+| `text` · `html [--selector]` · `eval <js\|->` · `screenshot [file] [--full] [--ref N]` | |
+| `tabs` · `tab <n>` · `closetab [n] [--force]` · `back` · `forward` · `reload` | |
+| `status` · `launch [--headless]` · `close` · `mcp` | |
+
+MCP tools (same engine): `browser_open`, `browser_snapshot`, `browser_click`, `browser_type`,
+`browser_select`, `browser_press`, `browser_scroll`, `browser_hover`, `browser_wait`,
+`browser_text`, `browser_screenshot` (returns the image), `browser_eval`, `browser_tabs`.
+
+| Env | Default | |
+| --- | --- | --- |
+| `BROWSER_MODE` | set by `browsectl use` | `user` (your browser) or `managed` |
+| `BROWSER_USER_DATA_DIR` | auto-detect | which user browser to attach to |
+| `BROWSER_CDP_PORT` | `9333` | managed browser's DevTools port |
+| `BROWSER_PROFILE_DIR` | `~/.local/share/reach/chrome-profile` | Chrome profile |
+| `CHROME_BIN` | auto-detect | browser executable |
+| `BROWSER_HEADLESS` | off | `1` = auto-launch headless |
+| `BROWSER_AUTOLAUNCH` | on | `0` = require `browsectl launch` |
+| `BROWSER_DIALOG` | `auto` | JS dialogs: alerts accepted, confirm/prompt dismissed; or `accept` / `dismiss` |
+
+Chrome refuses `--remote-debugging-port` on its default data directory, which is why
+user mode goes through the `chrome://inspect` toggle instead.
 
 ## Desktop: `computer-use-linux`
 
-`reach desktop …` forwards to the MCP server's own CLI, which doubles as a
-scriptable client:
+`reach setup` installs it from npm (it downloads its prebuilt binary from the project's
+GitHub releases), enables AT-SPI, and then:
+
+- **GNOME:** installs the window-targeting Shell extension. Log out and back in afterwards.
+- **Hyprland:** checks for `hyprctl`, `wtype` and `grim`.
 
 ```bash
 reach desktop doctor
-reach desktop list_windows
+reach desktop windows           # open windows
+reach desktop apps              # accessible applications
+reach desktop state             # accessibility tree with element indices
 reach desktop screenshot
-reach desktop get_app_state      # screenshot + accessibility tree with element indices
-reach desktop click <index>
-reach desktop type_text "hello"
 ```
 
-Once `reach install` has run, OpenCode exposes the same capabilities as tools
-(`cu_screenshot`, `cu_click`, `cu_type_text`, …). The `cu` server is configured
-with `codemode: false` so even small local models get direct tools, and with
-`COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP=1` so the input portal grant is
-remembered across sessions (you approve it once).
+Agents get the full tool set (`get_app_state`, `click`, `type_text`, `press_key`, `scroll`,
+`list_windows`, …) through the `reach-desktop` MCP server.
 
-### Linux session notes
-
-| | GNOME Wayland | X11 |
-| --- | --- | --- |
-| Screenshots | GNOME Shell / xdg-desktop-portal | `scrot`/`import` |
-| Input | RemoteDesktop portal (consent once) or `ydotool` | `xdotool` |
-| Window targeting | GNOME Shell extension (needs one relogin) | `wmctrl` + `xprop` |
-
-`reach setup` runs `computer-use-linux setup` (enables AT-SPI) and
-`computer-use-linux setup-window-targeting` (installs the GNOME Shell
-extension). **Log out and back in** so GNOME loads the extension, then
-`reach doctor`.
-
-If portal input ever feels slow, install a native fallback:
-
-```bash
-sudo apt install ydotool && systemctl --user enable --now ydotoold
-```
+The `reach-desktop` server sets `COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP=1`, so you
+approve the input portal once. Apps that were already running before setup need a
+restart to expose their accessibility tree.
 
 ## Security
 
-These tools let an agent **act as you**. Treat them accordingly.
+These tools let an agent **act as you**.
 
-- **The desktop half is destructive by design** — it can click and type anywhere
-  the user can. Its optional `run_shell` tool is deliberately left disabled.
-  Gate tools you do not want with OpenCode `permissions`:
-  ```jsonc
-  { "permissions": [ { "action": "cu_type_text", "resource": "*", "effect": "deny" } ] }
-  ```
-- **It can screenshot everything on screen.** Do not run it when sensitive data
-  from other people is visible.
-- **Sharing your real Chrome profile** means the agent inherits your logins. That
-  is often the point, but it is your call — the default is a dedicated profile.
-- Killing the browser/desktop server immediately revokes the agent's access.
+- The desktop server can click and type anywhere you can, and screenshot everything on
+  screen. Its `run_shell` tool stays disabled. Turn it off per agent when you do not
+  need it (OpenCode: `"tools": { "reach-desktop_*": false }`), or skip it with
+  `reach install --no-desktop`.
+- In managed mode the browser uses its own profile and listens on `127.0.0.1` only.
+  In user mode the broker's socket lives in your private `$XDG_RUNTIME_DIR` (mode 0600). It no longer passes
+  `--remote-allow-origins=*`, so web pages cannot connect to the DevTools socket.
+- `closetab` refuses to close tabs the agent did not open, and `confirm()` dialogs
+  (such as "Delete?") are dismissed by default.
+- Killing Chrome or the MCP server revokes access immediately.
+
+## Development
+
+```bash
+npm test        # unit tests + end-to-end tests against headless Chrome and the MCP server
+```
 
 ## Credits
 
-- Desktop control is [`computer-use-linux`](https://github.com/agent-sh/computer-use-linux)
-  by [agent-sh](https://github.com/agent-sh) — MIT. `opencode-reach` depends on it
-  and does not vendor or relicense it.
-- `browsectl` and the installer are original to this project.
+- Desktop control is [`computer-use-linux`](https://github.com/agent-sh/computer-use-linux) by
+  [agent-sh](https://github.com/agent-sh) (MIT). It is installed as a dependency, not vendored.
+- `browsectl`, the MCP server, and the installer are original to this project.
 
 ## License
 

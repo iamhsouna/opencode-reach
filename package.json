@@ -1,7 +1,7 @@
 {
   "name": "opencode-reach",
-  "version": "0.1.0",
-  "description": "Give an OpenCode agent eyes and hands: Chrome browser control (browsectl) plus Linux desktop control via computer-use-linux, in one install.",
+  "version": "0.3.0",
+  "description": "Give any coding agent eyes and hands: real Chrome control (CLI + MCP) and Linux desktop control, wired into Claude Code, OpenCode, Codex, Gemini CLI, Cursor and Crush in one command.",
   "license": "MIT",
   "author": "Hsouna Zinoubi",
   "type": "commonjs",
@@ -14,23 +14,30 @@
   },
   "files": [
     "bin",
+    "lib",
     "skills",
     "README.md",
     "LICENSE"
   ],
   "keywords": [
-    "opencode",
     "agent",
-    "computer-use",
-    "browser",
-    "chrome",
-    "cdp",
-    "playwright-alternative",
-    "mcp",
-    "linux",
-    "wayland",
     "at-spi",
-    "automation"
+    "automation",
+    "browser",
+    "cdp",
+    "chrome",
+    "claude-code",
+    "codex",
+    "computer-use",
+    "crush",
+    "cursor",
+    "gemini-cli",
+    "hyprland",
+    "linux",
+    "mcp",
+    "opencode",
+    "playwright-alternative",
+    "wayland"
   ],
   "repository": {
     "type": "git",
@@ -39,5 +46,8 @@
   "bugs": {
     "url": "https://github.com/iamhsouna/opencode-reach/issues"
   },
-  "homepage": "https://github.com/iamhsouna/opencode-reach#readme"
+  "homepage": "https://github.com/iamhsouna/opencode-reach#readme",
+  "scripts": {
+    "test": "node --test test/"
+  }
 }

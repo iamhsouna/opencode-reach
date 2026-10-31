@@ -1,417 +1,145 @@
 #!/usr/bin/env node
 /*
  * browsectl — part of opencode-reach.
- *
- * A tiny, dependency-free browser controller. Drives a real Chrome over the
- * DevTools Protocol (CDP) so an agent can browse the web through ordinary shell
- * commands — including harnesses where MCP tool types are restricted.
- *
- * Uses only Node built-ins (global fetch + global WebSocket, Node >= 22).
- *
- * Chrome runs in its own persistent profile (~/.local/share/reach/chrome-profile)
- * so it never touches your normal browser session. Set BROWSER_PROFILE_DIR to
- * share your real profile instead.
+ * Drive a real Chrome over the DevTools Protocol from the shell (or as an MCP
+ * server with `browsectl mcp`). Dependency-free: Node 22+ built-ins only.
  */
+"use strict";
 
-const { spawn } = require("node:child_process");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
+const { Browser } = require("../lib/browser");
+const PKG = require("../package.json");
 
-const PORT = Number(process.env.BROWSER_CDP_PORT || 9222);
-const BASE = `http://127.0.0.1:${PORT}`;
-const HOME = os.homedir();
-const STATE_DIR = path.join(HOME, ".local", "share", "reach");
-// Dedicated profile by default: never touches the user's normal Chrome session.
-// Point BROWSER_PROFILE_DIR at your real profile (e.g. ~/.config/google-chrome)
-// if you want the agent to share your logins.
-const PROFILE_DIR =
-  process.env.BROWSER_PROFILE_DIR || path.join(HOME, ".local", "share", "reach", "chrome-profile");
-const STATE_FILE = path.join(STATE_DIR, "state.json");
-const CHROME_BIN =
-  process.env.CHROME_BIN ||
-  ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
-    .find((p) => { try { return fs.existsSync(p); } catch { return false; } }) ||
-  "google-chrome";
+const VALUE_FLAGS = new Set(["timeout", "max", "max-text", "selector", "ref", "format", "quality", "out", "profile"]);
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-/* ------------------------------- CDP core -------------------------------- */
-
-class CDP {
-  constructor(wsUrl) { this.wsUrl = wsUrl; this.id = 0; this.pending = new Map(); }
-  async connect() {
-    this.ws = new WebSocket(this.wsUrl);
-    await new Promise((res, rej) => {
-      this.ws.onopen = res;
-      this.ws.onerror = (e) => rej(new Error("websocket error: " + (e.message || "connect failed")));
-    });
-    this.ws.onmessage = (ev) => {
-      const m = JSON.parse(ev.data);
-      if (m.id && this.pending.has(m.id)) {
-        const { res, rej } = this.pending.get(m.id);
-        this.pending.delete(m.id);
-        if (m.error) rej(new Error(m.error.message || JSON.stringify(m.error)));
-        else res(m.result);
-      }
-    };
+function parseArgs(argv) {
+  const pos = [], flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") { pos.push(...argv.slice(i + 1)); break; }
+    if (a.startsWith("--") && a.length > 2) {
+      const eq = a.indexOf("=");
+      const key = eq > 0 ? a.slice(2, eq) : a.slice(2);
+      if (eq > 0) flags[key] = a.slice(eq + 1);
+      else if (VALUE_FLAGS.has(key) && i + 1 < argv.length) flags[key] = argv[++i];
+      else flags[key] = true;
+    } else pos.push(a);
   }
-  send(method, params = {}) {
-    const id = ++this.id;
-    return new Promise((res, rej) => {
-      this.pending.set(id, { res, rej });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-  close() { try { this.ws.close(); } catch {} }
+  return { pos, flags };
 }
 
-async function httpJson(url, opts) {
-  const r = await fetch(url, opts);
-  return r.json();
+const num = (v, d) => (v === undefined || v === true ? d : Number(v));
+
+const HELP = `browsectl v${PKG.version} — control a real Chrome from the shell
+
+Usage: browsectl <command> [args] [--flags]
+
+  use user|managed               user = YOUR running browser with your logins
+                                 (enable chrome://inspect/#remote-debugging once);
+                                 managed = separate automation profile (default)
+  launch [--headless]            start the automation Chrome (managed mode)
+  status                         is Chrome up? lists tabs
+  open <url|search> [--here]     open in a NEW tab (alias: newtab); --here = current tab
+  goto <url>                     navigate the CURRENT tab
+  snapshot [--max N] [--max-text N]   title, text, interactive elements with [ref]s
+  click <ref> [--double|--right] click an element (real mouse events)
+  type <ref> <text> [--enter] [--append]   fill a field (replaces text by default)
+  select <ref> <option…>         choose option(s) in a <select>
+  press <key>                    Enter, Escape, Tab, ArrowDown, Control+a, …
+  hover <ref>                    move the mouse over an element
+  scroll [up|down|top|bottom|<ref>] [px]
+  wait <text> | --selector <css> [--gone] [--timeout ms] | wait <ms>
+  text [--max N]                 visible text of the page
+  html [--selector css]          page (or element) HTML
+  eval <js>                      run JavaScript; prints the result ("-" reads stdin)
+  screenshot [file] [--full] [--ref N] [--format jpeg]
+  tabs | tab <n|id> | closetab [n|id] [--force]
+  back | forward | reload
+  close                          quit the automation Chrome (user mode: just disconnect)
+  mcp                            run as an MCP server on stdio
+
+Loop: open <url> → snapshot → click/type → snapshot …
+Env: BROWSER_MODE=user|managed BROWSER_CDP_PORT (9333) BROWSER_PROFILE_DIR CHROME_BIN BROWSER_HEADLESS=1
+     BROWSER_AUTOLAUNCH=0 BROWSER_DIALOG=auto|accept|dismiss`;
+
+async function readStdin() {
+  let s = "";
+  for await (const chunk of process.stdin) s += chunk;
+  return s;
 }
 
-async function cdpAvailable() {
-  try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 1500);
-    await fetch(`${BASE}/json/version`, { signal: ctrl.signal });
-    clearTimeout(t);
-    return true;
-  } catch { return false; }
-}
-
-async function pages() {
-  const list = await httpJson(`${BASE}/json/list`);
-  return list.filter((t) => t.type === "page" && !t.url.startsWith("devtools://"));
-}
-
-function readState() {
-  try { return JSON.parse(fs.readFileSync(STATE_FILE, "utf8")); } catch { return {}; }
-}
-function writeState(s) {
-  // The agent's sandbox may not allow writing outside the workspace; never fail
-  // the command over bookkeeping.
-  try {
-    fs.mkdirSync(STATE_DIR, { recursive: true });
-    fs.writeFileSync(STATE_FILE, JSON.stringify(s));
-  } catch {}
-}
-
-async function currentPage(makeIfMissing = true) {
-  const ps = await pages();
-  const st = readState();
-  let p = ps.find((t) => t.id === st.current);
-  if (!p) p = ps.find((t) => t.url && t.url !== "about:blank") || ps[0];
-  if (!p && makeIfMissing) {
-    p = await httpJson(`${BASE}/json/new?${encodeURIComponent("about:blank")}`, { method: "PUT" });
-    await sleep(200);
-  }
-  if (p) writeState({ ...readState(), current: p.id });
-  return p;
-}
-
-async function withPage(fn) {
-  const p = await currentPage();
-  if (!p) throw new Error("no page available");
-  const cdp = new CDP(p.webSocketDebuggerUrl);
-  await cdp.connect();
-  try { return await fn(cdp); } finally { cdp.close(); }
-}
-
-async function evaluate(cdp, expression) {
-  const r = await cdp.send("Runtime.evaluate", {
-    expression, returnByValue: true, awaitPromise: true,
-  });
-  if (r.exceptionDetails) throw new Error(r.exceptionDetails.text || "JS error");
-  return r.result ? r.result.value : undefined;
-}
-
-async function waitForLoad(cdp, timeoutMs = 30000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const rs = await evaluate(cdp, "document.readyState");
-      if (rs === "complete") return true;
-    } catch {}
-    await sleep(200);
-  }
-  return false;
-}
-
-/* ------------------------------- commands -------------------------------- */
-
-async function launch(headless) {
-  if (await cdpAvailable()) {
-    console.log(`Chrome already listening on ${BASE}`);
-    return;
-  }
-  fs.mkdirSync(PROFILE_DIR, { recursive: true });
-  const args = [
-    `--remote-debugging-port=${PORT}`,
-    "--remote-allow-origins=*",
-    `--user-data-dir=${PROFILE_DIR}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--window-size=1280,900",
-    "--disable-features=Translate,MediaRouter",
-  ];
-  if (headless) args.push("--headless=new", "--disable-gpu");
-  else args.push("--start-maximized");
-  args.push("about:blank");
-
-  const child = spawn(CHROME_BIN, args, { detached: true, stdio: "ignore" });
-  child.unref();
-
-  for (let i = 0; i < 60; i++) {
-    await sleep(300);
-    if (await cdpAvailable()) {
-      console.log(`Chrome launched (${headless ? "headless" : "headful"}) on ${BASE}`);
-      console.log(`profile: ${PROFILE_DIR}`);
-      return;
-    }
-  }
-  throw new Error("Chrome did not open the debugging port in time");
-}
-
-async function openTab(url) {
-  if (!/^[a-z]+:\/\//i.test(url) && !url.startsWith("about:")) url = "https://" + url;
-  const t = await httpJson(`${BASE}/json/new?${encodeURIComponent(url)}`, { method: "PUT" });
-  await sleep(300);
-  writeState({ ...readState(), current: t.id });
-  return withPage(async (cdp) => {
-    await cdp.send("Page.enable");
-    await waitForLoad(cdp);
-    console.log(await evaluate(cdp, "JSON.stringify({title:document.title,url:location.href})"));
-  });
-}
-
-async function goto(url, useNewTab = false) {
-  if (useNewTab) return openTab(url);
-  if (!/^[a-z]+:\/\//i.test(url) && !url.startsWith("about:")) url = "https://" + url;
-  return withPage(async (cdp) => {
-    await cdp.send("Page.enable");
-    await cdp.send("Page.navigate", { url });
-    await waitForLoad(cdp);
-    const info = await evaluate(cdp, "JSON.stringify({title:document.title,url:location.href})");
-    console.log(info);
-  });
-}
-
-async function listTabs() {
-  const ps = await pages();
-  const st = readState();
-  ps.forEach((p) => console.log(`${p.id === st.current ? "*" : " "} ${p.title} — ${p.url}`));
-  if (!ps.length) console.log("(no tabs)");
-}
-
-async function text() {
-  return withPage(async (cdp) => {
-    const t = await evaluate(cdp, "document.body ? document.body.innerText : ''");
-    console.log(t || "(empty)");
-  });
-}
-
-async function html() {
-  return withPage(async (cdp) => {
-    const h = await evaluate(cdp, "document.documentElement ? document.documentElement.outerHTML : ''");
-    console.log(h.slice(0, 200000));
-  });
-}
-
-const SNAPSHOT_JS = `(() => {
-  const sel = 'a,button,input,select,textarea,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="tab"],[contenteditable="true"],[onclick]';
-  const els = [...document.querySelectorAll(sel)].filter((e) => {
-    const r = e.getBoundingClientRect();
-    const s = getComputedStyle(e);
-    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && r.top < 100000;
-  });
-  els.forEach((e, i) => e.setAttribute('data-codex-ref', String(i)));
-  const items = els.map((e, i) => ({
-    ref: i,
-    tag: e.tagName.toLowerCase(),
-    type: e.getAttribute('type') || '',
-    text: (e.innerText || e.value || e.getAttribute('placeholder') || e.getAttribute('aria-label') || e.getAttribute('title') || '').trim().replace(/\\s+/g, ' ').slice(0, 120),
-    href: e.tagName === 'A' ? (e.getAttribute('href') || '').slice(0, 200) : undefined,
-    name: e.getAttribute('name') || undefined,
-  }));
-  return JSON.stringify({
-    title: document.title,
-    url: location.href,
-    text: (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n').slice(0, 6000),
-    items,
-  });
-})()`;
-
-async function snapshot() {
-  return withPage(async (cdp) => {
-    const raw = await evaluate(cdp, SNAPSHOT_JS);
-    const d = JSON.parse(raw);
-    console.log(`# ${d.title}\n${d.url}\n`);
-    console.log(`## Page text\n${d.text || "(none)"}\n`);
-    console.log(`## Interactive elements (use their ref with: click <ref> / type <ref> <text>)`);
-    for (const it of d.items) {
-      const extra = it.type ? `[${it.type}]` : "";
-      const href = it.href ? ` -> ${it.href}` : "";
-      const name = it.name ? ` name="${it.name}"` : "";
-      console.log(`[${it.ref}] <${it.tag}>${extra}${name} "${it.text}"${href}`);
-    }
-  });
-}
-
-async function click(ref) {
-  return withPage(async (cdp) => {
-    const expr = `(() => {
-      const el = document.querySelector('[data-codex-ref="${ref}"]');
-      if (!el) return 'ERROR: no element with ref ${ref}; run snapshot again';
-      el.scrollIntoView({block:'center'});
-      el.click();
-      return 'clicked ' + el.tagName.toLowerCase() + ' "' + (el.innerText||el.value||'').trim().slice(0,80) + '"';
-    })()`;
-    console.log(await evaluate(cdp, expr));
-    await sleep(400);
-    await waitForLoad(cdp, 15000);
-  });
-}
-
-async function typeInto(ref, value, enter) {
-  return withPage(async (cdp) => {
-    const sel = JSON.stringify(`[data-codex-ref="${ref}"]`);
-    // Focus + clear the field (mirrors what a real user does, so React sees the change).
-    const focusRes = await evaluate(cdp, `(() => {
-      const el = document.querySelector(${sel});
-      if (!el) return 'ERROR: no element with ref ${ref}; run snapshot again';
-      el.scrollIntoView({block:'center'});
-      el.focus();
-      if (el.isContentEditable) { el.textContent = ''; }
-      else if (el.select) { try { el.select(); } catch {} }
-      else { el.value = ''; }
-      el.dispatchEvent(new Event('input', {bubbles:true}));
-      return 'focused ' + el.tagName.toLowerCase();
-    })()`);
-    console.log(focusRes);
-    // Real text insertion so frameworks (React/Vue) register the value.
-    await cdp.send("Input.insertText", { text: value });
-    console.log("typed: " + value);
-    if (enter) await pressKey(cdp, "Enter");
-  });
-}
-
-const KEYS = {
-  Enter: { code: "Enter", key: "Enter", vk: 13 },
-  Tab: { code: "Tab", key: "Tab", vk: 9 },
-  Escape: { code: "Escape", key: "Escape", vk: 27 },
-  Backspace: { code: "Backspace", key: "Backspace", vk: 8 },
-};
-
-async function pressKey(cdp, name) {
-  const k = KEYS[name] || { code: name, key: name, vk: 0 };
-  await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", code: k.code, key: k.key, windowsVirtualKeyCode: k.vk });
-  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", code: k.code, key: k.key, windowsVirtualKeyCode: k.vk });
-}
-
-async function press(name) {
-  return withPage(async (cdp) => {
-    await pressKey(cdp, name);
-    console.log(`pressed ${name}`);
-  });
-}
-
-async function evalJs(code) {
-  return withPage(async (cdp) => {
-    const v = await evaluate(cdp, code);
-    console.log(typeof v === "string" ? v : JSON.stringify(v, null, 2));
-  });
-}
-
-async function screenshot(out) {
-  return withPage(async (cdp) => {
-    const r = await cdp.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
-    const file = out || path.join("/tmp", `shot-${Date.now()}.png`);
-    fs.writeFileSync(file, Buffer.from(r.data, "base64"));
-    console.log(file);
-  });
-}
-
-async function nav(kind) {
-  return withPage(async (cdp) => {
-    if (kind === "back") await cdp.send("Page.navigateToHistoryEntry", await historyTarget(cdp, -1));
-    if (kind === "forward") await cdp.send("Page.navigateToHistoryEntry", await historyTarget(cdp, 1));
-    if (kind === "reload") await cdp.send("Page.reload", {});
-    await waitForLoad(cdp);
-    console.log(kind + " ok");
-  });
-}
-async function historyTarget(cdp, offset) {
-  const { currentIndex, entries } = await cdp.send("Page.getNavigationHistory");
-  const idx = Math.max(0, Math.min(entries.length - 1, currentIndex + offset));
-  return { entryId: entries[idx].id };
-}
-
-async function closeBrowser() {
-  try {
-    const v = await httpJson(`${BASE}/json/version`);
-    const cdp = new CDP(v.webSocketDebuggerUrl);
-    await cdp.connect();
-    await cdp.send("Browser.close").catch(() => {});
-    cdp.close();
-  } catch {}
-  console.log("close requested");
-}
-
-/* --------------------------------- main ---------------------------------- */
-
-async function main() {
-  const [cmd, ...rest] = process.argv.slice(2);
-  const args = rest.filter((a) => !a.startsWith("--"));
-  const flags = new Set(rest.filter((a) => a.startsWith("--")));
+async function run(argv) {
+  const [cmd, ...rest] = argv;
+  const { pos, flags } = parseArgs(rest);
+  const b = new Browser();
   switch (cmd) {
-    case "launch": return launch(flags.has("--headless"));
+    case "launch": return b.launch({ headless: !!flags.headless || b.cfg.headless });
+    case "status": return b.status();
+    case "open":
+    case "newtab": return b.open(pos.join(" ") || "about:blank", { newTab: !flags.here && !flags.current, timeout: num(flags.timeout, 30000) });
     case "goto":
-    case "open": return goto(args[0] || "about:blank", flags.has("--new"));
-    case "newtab": return openTab(args[0] || "about:blank");
-    case "tabs": return listTabs();
-    case "text": return text();
-    case "html": return html();
+    case "navigate": return b.open(pos.join(" ") || "about:blank", { newTab: !!flags.new, timeout: num(flags.timeout, 30000) });
     case "snapshot":
-    case "snap": return snapshot();
-    case "click": return click(args[0]);
-    case "type": {
-      const [ref, ...words] = args;
-      return typeInto(ref, words.join(" "), flags.has("--enter"));
+    case "snap": return b.snapshot({ maxElements: num(flags.max, flags.all ? 0 : 250), maxText: flags["no-text"] ? 0 : num(flags["max-text"], 4000) });
+    case "click": return b.click(pos[0], { double: !!flags.double, right: !!flags.right });
+    case "hover": return b.hover(pos[0]);
+    case "type":
+    case "fill": {
+      const [ref, ...words] = pos;
+      return b.type(ref, words.join(" "), { submit: !!(flags.enter || flags.submit), append: !!flags.append });
     }
-    case "press": return press(args[0] || "Enter");
-    case "eval": return evalJs(args.join(" "));
+    case "select": return b.select(pos[0], pos.slice(1));
+    case "press":
+    case "key": return b.press(pos[0] || "Enter");
+    case "scroll": return b.scroll(pos[0] || "down", pos[1]);
+    case "wait": {
+      if (pos.length === 1 && /^\d+$/.test(pos[0]) && !flags.selector) return b.wait({ ms: Number(pos[0]) });
+      return b.wait({ text: pos.length ? pos.join(" ") : undefined, selector: flags.selector, gone: !!flags.gone, timeout: num(flags.timeout, 10000) });
+    }
+    case "text": return b.text({ max: num(flags.max, 0) });
+    case "html": return b.html({ selector: flags.selector || pos[0], max: num(flags.max, 200000) });
+    case "eval":
+    case "js": return b.eval(pos.length === 1 && pos[0] === "-" ? await readStdin() : pos.join(" "));
     case "screenshot":
-    case "shot": return screenshot(args[0]);
+    case "shot": return b.screenshot({ file: pos[0] || flags.out, full: !!flags.full, ref: flags.ref, format: flags.format === "jpeg" || flags.format === "jpg" ? "jpeg" : "png", quality: num(flags.quality, undefined) });
+    case "tabs": return b.tabs();
+    case "tab":
+    case "switch": return b.switchTab(pos[0]);
+    case "closetab": return b.closeTab(pos[0], { force: !!flags.force });
     case "back":
     case "forward":
-    case "reload": return nav(cmd);
-    case "close": return closeBrowser();
-    case "status":
-      console.log((await cdpAvailable()) ? `up on ${BASE}` : "down");
-      if (await cdpAvailable()) return listTabs();
-      return;
-    default:
-      console.log(`browsectl — control Chrome from the shell
-
-Usage:
-  browsectl launch [--headless]   start the automation Chrome (own profile)
-  browsectl goto <url> [--new]    navigate the current tab (alias: open)
-  browsectl newtab <url>          open the URL in a NEW tab (leaves your tabs alone)
-  browsectl snapshot              page title, text, and interactive elements with refs
-  browsectl text                  visible text of the page
-  browsectl html                  full page HTML
-  browsectl click <ref>           click element by ref from snapshot
-  browsectl type <ref> <text> [--enter]
-  browsectl press <key>           Enter|Tab|Escape|Backspace
-  browsectl eval <js>             run JavaScript in the page
-  browsectl screenshot [file]     save a PNG of the page
-  browsectl tabs | back | forward | reload
-  browsectl status | close
-
-Typical loop:  launch -> goto URL -> snapshot -> click/type -> snapshot ...`);
+    case "reload": return b.history(cmd);
+    case "close":
+    case "quit":
+    case "disconnect": return b.close();
+    case "use":
+    case "mode": return pos[0] ? b.use(pos[0], { userDataDir: flags.profile }) : { text: `mode: ${b.cfg.mode}` };
+    case "version":
+    case "--version":
+    case "-v": return { text: PKG.version };
+    case undefined:
+    case "help":
+    case "--help":
+    case "-h": return { text: HELP };
+    default: {
+      const e = new Error(`unknown command "${cmd}"\n\n${HELP}`);
+      e.usage = true;
+      throw e;
+    }
   }
 }
 
-main().catch((e) => { console.error("browsectl: " + e.message); process.exit(1); });
+function main() {
+  const argv = process.argv.slice(2);
+  if (argv[0] === "mcp") {
+    const { serve } = require("../lib/mcp");
+    const { browserTools, BROWSER_INSTRUCTIONS } = require("../lib/browser-tools");
+    return serve({ name: "reach-browser", version: PKG.version, instructions: BROWSER_INSTRUCTIONS, tools: browserTools() });
+  }
+  run(argv).then(
+    (out) => { process.stdout.write((out && typeof out.text === "string" ? out.text : "ok") + "\n", () => process.exit(0)); },
+    (e) => { process.stderr.write(`browsectl: ${e.message}\n`, () => process.exit(e.usage ? 2 : 1)); },
+  );
+}
+
+if (require.main === module) main();
+module.exports = { parseArgs, run };
