@@ -20,7 +20,7 @@ launch `reach mcp browser` / `reach mcp desktop`.
 
 ```
 ┌─ any agent ───────────────────────────────────────────────────────────┐
-│  browser_* tools / browsectl ──CDP──▶ Chrome (own profile)            │
+│  browser_* tools / browsectl ──CDP──▶ Chrome (your browser / profile) │
 │  desktop tools ──▶ computer-use-linux ──AT-SPI + portals──▶ desktop   │
 └───────────────────────────────────────────────────────────────────────┘
 ```
@@ -42,7 +42,7 @@ node bin/reach.js install   # commands, skills, and MCP servers for every agent 
 reach doctor                # check everything
 ```
 
-or from npm: `npm i -g opencode-reach && reach setup && reach install`.
+or install globally from GitHub: `npm i -g github:iamhsouna/opencode-reach && reach setup && reach install`.
 
 `install` is idempotent and safe to re-run. It:
 

@@ -44,8 +44,11 @@ test.before(async () => {
 
 test.after(async () => {
   if (!skip) await run("close");
-  if (server) server.close();
-  fs.rmSync(STATE, { recursive: true, force: true });
+  if (server) {
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+  }
+  fs.rmSync(STATE, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test("CLI: open, snapshot, type, select, click, dialogs, submit", { skip, timeout: 120000 }, async () => {
@@ -110,7 +113,7 @@ test("user mode: attaches via the broker, never touches the user's tabs, never q
   assert.match((await urun("closetab")).out, /closed: Test/);
   assert.match((await urun("close")).out, /disconnected/);
   assert.match((await run("status")).out, /mode: managed — up/, "browser still running");
-  fs.rmSync(runDir, { recursive: true, force: true });
+  fs.rmSync(runDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test("MCP: initialize, list, call", { skip, timeout: 60000 }, async () => {
